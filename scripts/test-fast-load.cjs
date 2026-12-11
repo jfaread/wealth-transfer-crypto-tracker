@@ -20,6 +20,9 @@ const CHART_COINS=['BTC','ETH','BNB','XRP','SOL','SHIB','KISHU','WKC','CREPE'];
  const browser=await chromium.launch(require('./browser-launch.cjs')());
  for(const width of [320,390,768,1440]){
   const page=await browser.newPage({viewport:{width,height:900},reducedMotion:'reduce'});let providerCalls=0,snapshotCalls=0;page.on('pageerror',e=>console.error('PAGE ERROR',e.stack));
+  // These layout checks exercise cached interaction. Automatic reconnect and
+  // stale-quote recovery have their own fixtures below.
+  await page.addInitScript(()=>localStorage.setItem('wtct:v3:auto','false'));
   await page.route('**/*',async route=>{const u=new URL(route.request().url());if(u.origin==='https://tracker.test'&&u.pathname==='/'){await route.fulfill({contentType:'text/html',body:html});return;}if(u.origin==='https://tracker.test'&&u.pathname==='/data/ranges.json'){snapshotCalls++;await new Promise(r=>setTimeout(r,150));await route.fulfill({contentType:'application/json',body:snapshots});return;}if(u.hostname.includes('binance')||u.hostname.includes('coingecko'))providerCalls++;if(await serveAsset(route))return;await route.abort();});
   const started=Date.now();await page.goto('https://tracker.test/',{waitUntil:'domcontentloaded'});await page.locator('[data-series="CREPE"]').waitFor({timeout:1500});const firstChartMs=Date.now()-started;
   assert.equal(await page.locator('[data-series]').count(),CHART_COINS.length);assert.equal(providerCalls,0);
@@ -51,7 +54,7 @@ const CHART_COINS=['BTC','ETH','BNB','XRP','SOL','SHIB','KISHU','WKC','CREPE'];
   await fs.mkdir('qa',{recursive:true});await page.screenshot({path:`qa/tracker-${width}.png`,fullPage:true});console.log(JSON.stringify({width,firstChartMs,snapshotCalls,providerCalls}));await page.close();
  }
  // A stalled snapshot service must not delay the embedded first chart.
- const page=await browser.newPage();await page.route('**/*',async route=>{if(route.request().url()==='https://tracker.test/'){await route.fulfill({contentType:'text/html',body:html});return;}if(await serveAsset(route))return;await route.abort();});await page.goto('https://tracker.test/');assert.equal(await page.locator('[data-series]').count(),CHART_COINS.length);await page.close();
+ const page=await browser.newPage();await page.addInitScript(()=>localStorage.setItem('wtct:v3:auto','false'));await page.route('**/*',async route=>{if(route.request().url()==='https://tracker.test/'){await route.fulfill({contentType:'text/html',body:html});return;}if(await serveAsset(route))return;await route.abort();});await page.goto('https://tracker.test/');assert.equal(await page.locator('[data-series]').count(),CHART_COINS.length);await page.close();
  // Manual refresh must fetch fresh quotes, preserve history and permit immediate retries after failure.
  const oldSnapshots=JSON.parse(snapshots),aged=Date.now()-3*3600000;
  for(const b of Object.values(oldSnapshots.ranges)){
@@ -79,15 +82,25 @@ const CHART_COINS=['BTC','ETH','BNB','XRP','SOL','SHIB','KISHU','WKC','CREPE'];
   await route.fulfill({contentType:'application/json',body:JSON.stringify({prices:Array.from({length:25},(_,i)=>[start+i*step,p*(1+i/1000)])})});
  }
  async function openRefreshPage(options={}){
-  const settings={primary:'fresh',cache:'unavailable',history:'unavailable',selected:[],...options};
-  const calls={quote:0,cache:0,history:0,events:[],requestedCoins:[]},page=await browser.newPage();
-  const heldHistory=[];let historyWaiter=null;
+  const settings={primary:'fresh',cache:'unavailable',history:'unavailable',selected:[],autoRefresh:false,gateway:null,...options};
+  const calls={gateway:0,quote:0,cache:0,history:0,events:[],requestedCoins:[]},page=await browser.newPage();
+  const heldHistory=[],heldQuotes=[];let historyWaiter=null,quoteWaiter=null;
   const nextHistory=()=>heldHistory.length?Promise.resolve(heldHistory.shift()):new Promise((resolve,reject)=>{const timer=setTimeout(()=>{historyWaiter=null;reject(Error('Expected the next historical request.'));},5000);historyWaiter=route=>{clearTimeout(timer);resolve(route);};});
+  const nextQuote=()=>heldQuotes.length?Promise.resolve(heldQuotes.shift()):new Promise((resolve,reject)=>{const timer=setTimeout(()=>{quoteWaiter=null;reject(Error('Expected the next current-quote request.'));},5000);quoteWaiter=route=>{clearTimeout(timer);resolve(route);};});
   if(settings.clock)await page.clock.install({time:Date.now()});
+  // Keep manual transport tests independent of automatic startup checks. The
+  // stored setting is not overwritten on reload, so recovery tests can enable it.
+  await page.addInitScript(value=>{if(localStorage.getItem('wtct:v3:auto')===null)localStorage.setItem('wtct:v3:auto',JSON.stringify(value));},settings.autoRefresh);
   if(settings.stored)await page.addInitScript(value=>{if(!localStorage.getItem('wtct:v3:range:1D'))localStorage.setItem('wtct:v3:range:1D',JSON.stringify(value));},settings.stored);
   await page.route('**/*',async route=>{
    const u=new URL(route.request().url());
-   if(u.origin==='https://tracker.test'&&u.pathname==='/'){await route.fulfill({contentType:'text/html',body:oldHtml});return;}
+   if(u.origin==='https://tracker.test'&&u.pathname==='/'){await route.fulfill({contentType:'text/html',body:settings.gateway?oldHtml:oldHtml.replace(/<meta\b[^>]*name=["']wtct-quotes-api["'][^>]*>/g,'')});return;}
+   if(u.origin==='https://crypto-watch-alerts.jfaread-crypto-watch.workers.dev'&&u.pathname==='/v1/quotes'){
+    calls.gateway++;calls.events.push('gateway');
+    if(settings.gateway==='network'){await route.abort();return;}
+    const quotes=settings.gateway==='stored'?Object.fromEntries(settings.stored.data.map(([id,d])=>{const last=d.points.at(-1);return [cg[id],{usd:last.p,last_updated_at:Math.floor(last.t/1000)}];})):quotePayload('fresh');
+    await route.fulfill({contentType:'application/json',headers:{'Access-Control-Allow-Origin':'https://tracker.test'},body:JSON.stringify({version:1,source:'CoinGecko aggregate USD',checkedAt:Date.now(),quotes,unavailable:[],retainedIds:[],cached:true,degraded:false,retryAt:null})});return;
+   }
    if(u.origin==='https://tracker.test'&&u.pathname==='/data/ranges.json'){await route.fulfill({contentType:'application/json',body:JSON.stringify(oldSnapshots)});return;}
    if(u.origin==='https://tracker.test'&&u.pathname==='/data/quotes.json'){
     calls.cache++;calls.events.push('cache');
@@ -98,6 +111,7 @@ const CHART_COINS=['BTC','ETH','BNB','XRP','SOL','SHIB','KISHU','WKC','CREPE'];
    if(u.hostname==='api.coingecko.com'&&u.pathname==='/api/v3/simple/price'){
     calls.quote++;calls.events.push('quotes');calls.requestedCoins.push(u.searchParams.get('ids'));
     const mode=settings.primarySequence?.length?settings.primarySequence.shift():settings.primary;
+    if(mode==='controlled'){if(quoteWaiter){const resolve=quoteWaiter;quoteWaiter=null;resolve(route);}else heldQuotes.push(route);return;}
     await new Promise(r=>setTimeout(r,200));
     if(mode==='network'){await route.abort();return;}
     if(mode==='verified-older'){const last=new Map(settings.stored.data).get('XRP').points.at(-1);await route.fulfill({contentType:'application/json',body:JSON.stringify({ripple:{usd:last.p*0.99,last_updated_at:Math.floor((last.t-10000)/1000)}})});return;}
@@ -116,7 +130,7 @@ const CHART_COINS=['BTC','ETH','BNB','XRP','SOL','SHIB','KISHU','WKC','CREPE'];
   });
   await page.goto('https://tracker.test/'+(settings.selected.length?'?coins='+settings.selected.join(','):''));
   await page.locator('[data-series="'+(settings.selected[0]||'BTC')+'"]').waitFor();
-  return {page,settings,calls,nextHistory};
+  return {page,settings,calls,nextHistory,nextQuote};
  }
  async function waitForRefresh(page){await page.waitForFunction(()=>window.WealthTransferCryptoTracker.getState().busy===false);assert(await page.locator('#refresh').isEnabled());}
  const {page:refreshPage,settings,calls}=await openRefreshPage();
@@ -160,9 +174,30 @@ const CHART_COINS=['BTC','ETH','BNB','XRP','SOL','SHIB','KISHU','WKC','CREPE'];
  assert.equal(xrp.calls.quote,2);assert.equal(xrp.calls.cache,1);assert.equal(savedXrp.savedAt,recent.savedAt);assert.equal(savedXrp.spec.quoteCheckedAt,recent.spec.quoteCheckedAt);assert.equal(savedXrp.spec.quoteRefresh.state,'saved');assert.deepEqual(savedXrp.spec.quoteRefresh.retainedIds,['XRP']);assert.equal(savedXrp.data[0][1].points.at(-1).t,observedAt);assert.equal(savedXrp.data[0][1].points.at(-1).p,beforeXrp.series[0].last.p);
  assert.match(await xrp.page.locator('#warning').innerText(),/Could not check for newer prices for XRP/);assert.equal(await xrp.page.locator('#status').getAttribute('class'),'status failed');
  await xrp.page.locator('#wtct-timezone').selectOption('America/New_York');await xrp.page.getByText(/^Saved quotes ·.*Eastern Time/).waitFor();
- await xrp.page.reload();await xrp.page.getByText(/^Saved quotes ·.*Eastern Time/).waitFor();assert.equal(xrp.calls.quote,2);assert.match(await xrp.page.locator('#warning').innerText(),/Could not check for newer prices for XRP/);
- xrp.settings.primary='fresh';await xrp.page.locator('#refresh').click();await waitForRefresh(xrp.page);await xrp.page.getByText(/^Quotes updated ·/).waitFor();assert.equal(xrp.calls.quote,3);
+ // Reopening an unresolved check with automatic updates enabled must attempt
+ // recovery, rather than preserving the error for the two-hour chart-cache TTL.
+ xrp.settings.primary='fresh';await xrp.page.evaluate(()=>localStorage.setItem('wtct:v3:auto','true'));
+ await xrp.page.reload();await xrp.page.getByText(/^Quotes updated ·.*Eastern Time/).waitFor();await waitForRefresh(xrp.page);assert.equal(xrp.calls.quote,3,'Reopening performs one verified recovery without pressing Refresh');
  const renewedXrp=await xrp.page.evaluate(()=>JSON.parse(localStorage.getItem('wtct:v3:range:1D')));assert.equal(renewedXrp.spec.quoteRefresh.state,'updated');assert.deepEqual(renewedXrp.spec.quoteRefresh.retainedIds,[]);assert.equal(renewedXrp.data[0][1].points.at(-1).p,quoteResponse.ripple.usd);assert(!/Could not check for newer prices/.test(await xrp.page.locator('#warning').innerText()));await xrp.page.close();
+ // Reproduce the reported all-nine warning with two-minute-old observations.
+ // A shared successful check of those same observations must clear the old
+ // failure, retain exact local timestamps and never contact CoinGecko in Safari.
+ const allNine=structuredClone(checkedRecent);allNine.spec.quoteRefresh={state:'saved',phase:'quotes',retainedIds:CHART_COINS.slice(),failedIds:[],attemptedAt:Date.now()-30000,failureMessage:'Earlier provider connection failed'};
+ const shared=await openRefreshPage({gateway:'stored',primary:'network',stored:allNine,autoRefresh:true});
+ await shared.page.getByText(/^(?:Prices checked|Quotes updated) ·/).waitFor();await waitForRefresh(shared.page);
+ const sharedState=await shared.page.evaluate(()=>window.WealthTransferCryptoTracker.getState()),sharedSaved=await shared.page.evaluate(()=>JSON.parse(localStorage.getItem('wtct:v3:range:1D')));
+ assert.equal(shared.calls.gateway,1);assert.equal(shared.calls.cache,0);assert.equal(shared.calls.quote,0);assert.equal(sharedState.series.length,9);assert.deepEqual(sharedSaved.spec.quoteRefresh.retainedIds,[]);assert.equal(sharedSaved.spec.quoteRefresh.state,'updated');assert(await shared.page.locator('#warning').isHidden());
+ for(const [id,d]of allNine.data){const actual=sharedState.series.find(x=>x.id===id).last;assert.equal(actual.t,d.points.at(-1).t);assert.equal(actual.p,d.points.at(-1).p);}
+ await shared.page.reload();await shared.page.getByText(/^(?:Prices checked|Quotes updated) ·/).waitFor();assert(await shared.page.locator('#warning').isHidden());assert.equal(shared.calls.gateway,1,'A recovered fresh chart does not loop through redundant quote checks');await shared.page.close();
+ // A phone page being suspended must not count a cancelled network request as
+ // a completed price check or delay its next attempt for five minutes.
+ const suspended=await openRefreshPage({primary:'controlled',stored:checkedRecent,selected:['XRP'],autoRefresh:true}),pendingQuote=suspended.nextQuote();
+ await suspended.page.locator('#refresh').click();const suspendedRoute=await pendingQuote;
+ await suspended.page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true})));await waitForRefresh(suspended.page);
+ assert.equal((await suspended.page.evaluate(()=>window.WealthTransferCryptoTracker.getDiagnostics())).lastPricesCheck,0,'A cancelled request leaves recovery due');
+ suspended.settings.primary='fresh';await suspendedRoute.abort().catch(()=>{});
+ await suspended.page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true})));
+ await suspended.page.getByText(/^Quotes updated ·/).waitFor();await waitForRefresh(suspended.page);assert.equal(suspended.calls.quote,2,'Resuming retries the cancelled check once');await suspended.page.close();
  // A mixed result labels only the retained coin as saved when selecting it.
  const mixed=await openRefreshPage({primary:'selected-only',stored:recent,selected:['BTC','XRP']});
  await mixed.page.locator('#refresh').click();await waitForRefresh(mixed.page);await mixed.page.getByText(/^Saved quotes ·/).waitFor();

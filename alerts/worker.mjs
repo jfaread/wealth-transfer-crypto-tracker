@@ -1,6 +1,7 @@
 import worker, {CryptoAlertMonitor as Monitor} from './monitor.mjs';
 import {REST_POLL_MS, createKrakenRestFeed} from './rest-feed.mjs';
 import {connectKraken, probeKrakenStream} from './feeds.mjs';
+import {handleChartQuotes} from './chart-quotes.mjs';
 
 /**
  * Preserve the existing Durable Object identity, VAPID keys and stored rules.
@@ -64,4 +65,9 @@ export class CryptoAlertMonitor extends Monitor {
     return result;
   }
 }
-export default worker;
+export default {
+  fetch(request, env, ctx) {
+    if (new URL(request.url).pathname === '/v1/quotes') return handleChartQuotes(request, env, ctx);
+    return worker.fetch(request, env, ctx);
+  },
+};

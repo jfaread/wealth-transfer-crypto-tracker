@@ -232,6 +232,12 @@ export class CryptoAlertMonitor {
       await this.ready;
       checkOrigin(request);
       const path = new URL(request.url).pathname;
+      // Preserve the read-only health route already deployed in production.
+      if (request.method === 'GET' && path === '/v1/health') {
+        const enabled = isActive(this.env);
+        const {status, lastObservedAt, freshCoins} = this.monitor();
+        return json({enabled, status, lastObservedAt, freshCoins}, enabled ? 200 : 503);
+      }
       if (request.method === 'GET' && path === '/v1/config') {
         if (isActive(this.env)) {
           await this.locked(async () => {

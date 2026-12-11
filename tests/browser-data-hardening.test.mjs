@@ -4,11 +4,58 @@ const part=(start,end)=>html.slice(html.indexOf(start),html.indexOf(end,html.ind
 const now=Date.now(),HOUR=3600000,cg={BTC:'bitcoin',ETH:'ethereum',BNB:'binancecoin',XRP:'ripple',SOL:'solana',SHIB:'shiba-inu',KISHU:'kishu-inu',WKC:'wiki-cat',CREPE:'crepe-2'};
 class Clock extends Date {static now(){return now;}}
 const q=(p,t=now)=>({usd:p,last_updated_at:Math.floor(t/1000)});
-function quoteEnv(requestJSON){
- const context=vm.createContext({Date:Clock,URL,URLSearchParams,DOMException,Map,AbortController,setTimeout,clearTimeout,backoffs:new Map(),CG_IDS:cg,ids:Object.keys(cg),RANGES:{'1D':{interval:'5m',step:300000}},location:{href:'https://jfaread.github.io/wealth-transfer-crypto-tracker/'},requestJSON});
+const gateway='https://crypto-watch-alerts.jfaread-crypto-watch.workers.dev/v1/quotes';
+function quoteEnv(requestJSON,options={}){
+ const document=options.gateway?{querySelector:selector=>selector==='meta[name="wtct-quotes-api"]'?{content:options.gateway}:null}:undefined;
+ const context=vm.createContext({Date:Clock,URL,URLSearchParams,DOMException,Map,AbortController,setTimeout,clearTimeout,backoffs:new Map(),CG_IDS:cg,ids:Object.keys(cg),RANGES:{'1D':{interval:'5m',step:300000}},location:{href:'https://jfaread.github.io/wealth-transfer-crypto-tracker/'},requestJSON,...(document?{document}:{})});
  vm.runInContext(part('function validBundle','for(const range of Object.keys(RANGES))')+part('function validCurrentQuotes','function applyCurrentQuotes')+'\nglobalThis.get=fetchCurrentQuotes;',context);
  context.get.validBundle=context.validBundle;return context.get;
 }
+function gatewayPayload(quotes,overrides={}){return {version:1,source:'CoinGecko aggregate USD',checkedAt:now,quotes,unavailable:[],retainedIds:[],cached:true,degraded:false,retryAt:null,...overrides};}
+
+test('a confirmed shared quote response avoids browser provider and static-cache requests',async()=>{
+ const calls=[],values=Object.fromEntries(Object.values(cg).map((id,i)=>[id,q(i+1,now-60000)]));
+ const get=quoteEnv(async url=>{calls.push(String(url));assert.equal(String(url),gateway);return gatewayPayload(values);},{gateway});
+ const result=await get(Object.keys(cg),new AbortController().signal);
+ assert.deepEqual(calls,[gateway]);assert.equal(result.quotes.size,9);assert.deepEqual(Array.from(result.retainedIds),[]);assert.equal(result.failureMessage,null);
+ for(const [id,key]of Object.entries(cg)){assert.equal(result.quotes.get(id).p,values[key].usd);assert.equal(result.quotes.get(id).t,values[key].last_updated_at*1000);}
+});
+test('a fresh shared check clears all nine retained outcomes without replacing identical observations',async()=>{
+ const observed=Math.floor((now-60000)/1000)*1000,entries=Object.fromEntries(Object.keys(cg).map((id,i)=>[id,[i+1,observed]]));
+ const saved=retainedBundle(entries,{quoteRefresh:{state:'saved',phase:'quotes',retainedIds:Object.keys(cg),failedIds:[],attemptedAt:now-30000,failureMessage:'Earlier network interruption'}});
+ const values=Object.fromEntries(Object.entries(entries).map(([id,[p,t]])=>[cg[id],q(p,t)]));
+ const calls=[],get=quoteEnv(async url=>{calls.push(String(url));return gatewayPayload(values);},{gateway});
+ assert.equal(get.validBundle(saved),true);const result=await get(Object.keys(cg),new AbortController().signal,[saved]);
+ assert.deepEqual(calls,[gateway]);assert.deepEqual(Array.from(result.retainedIds),[]);assert.equal(result.failureMessage,null);
+ for(const [id,[p,t]]of Object.entries(entries))assert.deepEqual({...result.quotes.get(id)},{p,t});
+});
+test('degraded shared quotes are confirmed per coin by the published fallback without rolling back prices',async()=>{
+ const calls=[],get=quoteEnv(async url=>{
+  calls.push(String(url));
+  if(String(url)===gateway)return gatewayPayload({bitcoin:q(10,now-60000),ethereum:q(20,now-10000)},{retainedIds:['ETH'],unavailable:['XRP'],degraded:true});
+  assert.match(String(url),/\/data\/quotes\.json$/);return {version:1,quotes:{ethereum:q(19,now-30000),ripple:q(30,now-15000)}};
+ },{gateway});
+ const result=await get(['BTC','ETH','XRP'],new AbortController().signal);
+ assert.equal(calls.length,2);assert.equal(result.quotes.get('BTC').p,10);assert.equal(result.quotes.get('ETH').p,20);assert.equal(result.quotes.get('ETH').t,Math.floor((now-10000)/1000)*1000);assert.equal(result.quotes.get('XRP').p,30);assert.deepEqual(Array.from(result.retainedIds),[]);assert.equal(result.failureMessage,null);
+});
+test('a degraded shared quote does not become a successful check when every fallback also fails',async()=>{
+ const calls=[],get=quoteEnv(async url=>{
+  calls.push(String(url));if(String(url)===gateway)return gatewayPayload({bitcoin:q(10,now-60000),ethereum:q(20,now-30000)},{retainedIds:['ETH'],degraded:true});
+  throw Error('Source unavailable');
+ },{gateway});
+ const result=await get(['BTC','ETH'],new AbortController().signal);
+ assert.equal(calls.length,3);assert.equal(result.quotes.size,2);assert.deepEqual(Array.from(result.retainedIds),['ETH']);assert.equal(result.quotes.get('BTC').p,10);assert.equal(result.quotes.get('ETH').p,20);assert.ok(result.failureMessage);
+});
+test('malformed shared quote identity is rejected before the normal published fallback is used',async t=>{
+ for(const change of [{version:2},{source:'Kraken USD'}])await t.test(JSON.stringify(change),async()=>{
+  const calls=[],get=quoteEnv(async url=>{calls.push(String(url));return String(url)===gateway?gatewayPayload({ripple:q(999)},change):{version:1,quotes:{ripple:q(1.25)}};},{gateway});
+  const result=await get(['XRP'],new AbortController().signal);assert.equal(calls.length,2);assert.match(calls[1],/\/data\/quotes\.json$/);assert.equal(result.quotes.get('XRP').p,1.25);assert.deepEqual(Array.from(result.retainedIds),[]);
+ });
+});
+test('cancelling the shared request prevents every fallback from starting',async()=>{
+ const controller=new AbortController(),calls=[],get=quoteEnv(async url=>{calls.push(String(url));controller.abort();throw new DOMException('Cancelled','AbortError');},{gateway});
+ await assert.rejects(get(['XRP'],controller.signal),error=>error.name==='AbortError');assert.deepEqual(calls,[gateway]);
+});
 function retainedBundle(entries={XRP:[1.25,now-120000]},overrides={}){
  const end=Math.max(...Object.values(entries).map(([,t])=>t)),start=Math.floor((end-86400000)/HOUR)*HOUR;
  return {spec:{range:'1D',start,end,step:HOUR,interval:'approximately hourly',source:'CoinGecko live',currency:'USD',quoteCheckedAt:now-60000,historySavedAt:now-3*HOUR,...overrides},

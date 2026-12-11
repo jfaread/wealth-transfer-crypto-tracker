@@ -6,6 +6,7 @@ import { createECDH, createDecipheriv, createPublicKey, hkdfSync, randomBytes, r
 import { Buffer } from 'node:buffer';
 import { Miniflare, convertV4MiniflareOptions, Log, LogLevel } from 'miniflare';
 import { generateVAPIDKeys } from 'web-push';
+import {CHART_QUOTE_COINS} from '../alerts/chart-quotes.mjs';
 
 // Build first with npm run check:worker. A dedicated run can select an isolated
 // bundle with CRYPTO_WATCH_RUNTIME_BUNDLE; no production credentials are used.
@@ -132,6 +133,56 @@ test('Workerd: disabled service exposes honest configuration and refuses registr
   } finally {
     await mf.dispose();
   }
+});
+
+test('Workerd: shared chart quotes work independently of alerts and reuse verified cache', {skip, timeout: 20_000}, async () => {
+  let outboundCount = 0;
+  const observedAt = Math.floor(Date.now() / 1000);
+  const quotes = Object.fromEntries(Object.values(CHART_QUOTE_COINS).map((id, i) => [id, {usd: i + 1, last_updated_at: observedAt}]));
+  const mf = makeRuntime({}, async request => {
+    outboundCount++;
+    const url = new URL(request.url);
+    assert.equal(url.origin, 'https://api.coingecko.com');
+    assert.equal(url.pathname, '/api/v3/simple/price');
+    assert.equal(url.searchParams.get('ids'), Object.values(CHART_QUOTE_COINS).join(','));
+    assert.equal(url.searchParams.get('vs_currencies'), 'usd');
+    return Response.json(quotes);
+  });
+  try {
+    const first = await call(mf, '/v1/quotes');
+    const data = await first.json();
+    assert.equal(first.status, 200, JSON.stringify({data, outboundCount}));
+    assert.equal(first.headers.get('Access-Control-Allow-Origin'), siteOrigin);
+    assert.equal(data.source, 'CoinGecko aggregate USD');
+    assert.equal(data.degraded, false);
+    assert.deepEqual(data.quotes, quotes);
+    assert.deepEqual(data.retainedIds, []);
+    const second = await call(mf, '/v1/quotes');
+    assert.equal(second.status, 200);
+    assert.equal((await second.json()).cached, true);
+    assert.equal(outboundCount, 1, 'A second page check must reuse the shared verified response');
+    assert.equal((await call(mf, '/v1/quotes?url=https://example.com')).status, 400);
+    assert.equal(outboundCount, 1);
+  } finally { await mf.dispose(); }
+});
+
+test('Workerd: existing health route stays read-only and starts no price feed', {skip, timeout: 20_000}, async () => {
+  let outboundCount = 0;
+  const mf = makeRuntime({}, async () => {
+    outboundCount++;
+    throw Error('Health checks must not contact an upstream source');
+  });
+  try {
+    const first = await call(mf, '/v1/health');
+    assert.equal(first.status, 503);
+    const data = await first.json();
+    assert.deepEqual(Object.keys(data).sort(), ['enabled', 'freshCoins', 'lastObservedAt', 'status']);
+    assert.equal(data.enabled, false);
+    assert.deepEqual(data.freshCoins, []);
+    const second = await call(mf, '/v1/health');
+    assert.deepEqual(await second.json(), data);
+    assert.equal(outboundCount, 0);
+  } finally { await mf.dispose(); }
 });
 
 test('Workerd: actual Durable Object registers, saves drafts, encrypts a mocked push and deletes access', { skip, timeout: 30_000 }, async () => {
