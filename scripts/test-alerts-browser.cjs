@@ -53,6 +53,12 @@ const TYPES={'.html':'text/html','.js':'text/javascript','.css':'text/css','.jso
    const req=route.request(),u=new URL(req.url());
    if(u.origin===API){
     if(req.method()==='OPTIONS')return route.fulfill({status:204,headers:cors});
+    // Public chart refreshes share this origin but do not enrol a device or
+    // belong to the authenticated alert request sequence under test.
+    if(req.method()==='GET'&&u.pathname==='/v1/quotes'){
+     assert.equal(req.headers().authorization,undefined,'Chart quotes must not carry a device token');
+     return route.abort();
+    }
     if(apiHandler)return apiHandler(route);
     return route.abort();
    }
