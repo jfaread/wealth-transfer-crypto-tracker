@@ -59,7 +59,8 @@ export function retryAt(value,now){
 }
 function error(message,properties={}){return Object.assign(new Error(message),properties);}
 function cancel(response,reader){try{Promise.resolve(reader?reader.cancel():response?.body?.cancel()).catch(()=>{});}catch{}}
-async function request(url,{fetchImpl,timeoutMs,maxBytes}){
+// Single bounded attempt. The history service schedules its own persisted retries.
+export async function request(url,{fetchImpl,timeoutMs,maxBytes}){
  const controller=new AbortController();let response,reader,timer,expired=false;
  const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>{expired=true;controller.abort();cancel(response,reader);reject(error('Provider request timed out',{transient:true}));},timeoutMs);});
  const work=(async()=>{

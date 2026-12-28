@@ -31,6 +31,32 @@ npm run test:alerts-browser
 
 Browser checks use installed Chrome or Chromium. `PLAYWRIGHT_CHROMIUM_EXECUTABLE` can select an installed browser. Runtime tests use the actual Worker bundle with outbound traffic fully mocked; they do not send real notifications.
 
-The current public market-data workflow has a `23 * * * *` schedule. The schedule's presence does **not** establish that hourly executions are taking place; that remains unverified. Manual price refresh operates independently of the alert service and the historical-data build.
+## Chart history
 
-Code-push releases reuse the genuine committed historical snapshot and keep its original dates. Scheduled and manually dispatched builds attempt new history. Every publication still checks the separate current-quote cache and validates the snapshot before deploying; historical-provider retries do not delay a website-only release.
+The GitHub Pages workflow requests four refreshes an hour. The chart can recover
+between publications using the [history service](https://crypto-watch-history.jfaread-crypto-watch.workers.dev/v1/health).
+This service uses separate storage and has no alert binding or keys. A fresh
+quote never changes the historical observation time.
+
+The service keeps verified CoinGecko USD windows and reads the repository's
+published data independently. If hours are missing it checks the DefiLlama USD
+chart for those exact CoinGecko IDs. The chart, observation inspector and CSV
+credit any secondary data. A later complete primary window supersedes it.
+Gaps remain visible wherever both sources lack a genuine observation.
+
+The SQLite Durable Object in `history/` persists timestamps, data, reservations
+and retries. The clock runs independently of visitors. A five-minute Cloudflare
+trigger checks the next alarm and refreshes due recovery sources. The direct
+CoinGecko lane has a separate ceiling of 320 attempts per UTC day. An access
+refusal pauses this lane for a day. DefiLlama is checked as a batch at most
+once per 15 minutes on success. The repository mirror checks its manifest
+before downloading any changed publication. The health report distinguishes
+source failures from the per-asset age and gaps of the combined chart.
+
+The history Worker is deployed separately using `history/wrangler.jsonc`.
+Preserve the existing namespace and migration tag on updates. The public
+routes are `/v1/history/31`, `/v1/history/365` and `/v1/health`. After changes
+run `node --test tests/market-history.test.mjs tests/browser-data-hardening.test.mjs`
+and the normal build and browser checks. Verify all 18 windows and the next
+recovery attempt. If maintenance requires pausing the history collector, its
+own setting is `COLLECT_HISTORY`. Keep phone alert configuration separate.

@@ -83,7 +83,7 @@ const CHART_COINS=['BTC','ETH','BNB','XRP','SOL','SHIB','KISHU','WKC','CREPE'];
  }
  async function openRefreshPage(options={}){
   const settings={primary:'fresh',cache:'unavailable',history:'unavailable',selected:[],autoRefresh:false,gateway:null,...options};
-  const calls={gateway:0,quote:0,cache:0,history:0,events:[],requestedCoins:[]},page=await browser.newPage();
+  const calls={gateway:0,windows:0,quote:0,cache:0,history:0,events:[],requestedCoins:[]},page=await browser.newPage();
   const heldHistory=[],heldQuotes=[];let historyWaiter=null,quoteWaiter=null;
   const nextHistory=()=>heldHistory.length?Promise.resolve(heldHistory.shift()):new Promise((resolve,reject)=>{const timer=setTimeout(()=>{historyWaiter=null;reject(Error('Expected the next historical request.'));},5000);historyWaiter=route=>{clearTimeout(timer);resolve(route);};});
   const nextQuote=()=>heldQuotes.length?Promise.resolve(heldQuotes.shift()):new Promise((resolve,reject)=>{const timer=setTimeout(()=>{quoteWaiter=null;reject(Error('Expected the next current-quote request.'));},5000);quoteWaiter=route=>{clearTimeout(timer);resolve(route);};});
@@ -95,6 +95,18 @@ const CHART_COINS=['BTC','ETH','BNB','XRP','SOL','SHIB','KISHU','WKC','CREPE'];
   await page.route('**/*',async route=>{
    const u=new URL(route.request().url());
    if(u.origin==='https://tracker.test'&&u.pathname==='/'){await route.fulfill({contentType:'text/html',body:settings.gateway?oldHtml:oldHtml.replace(/<meta\b[^>]*name=["']wtct-quotes-api["'][^>]*>/g,'')});return;}
+   if(u.origin==='https://crypto-watch-history.jfaread-crypto-watch.workers.dev'&&u.pathname==='/v1/history/31'){
+    if(!settings.window){await route.abort();return;}
+    calls.windows++;
+    const at=Date.now(),step=3600000,end=Math.floor((quoteResponse.bitcoin.last_updated_at*1000-1000)/step)*step,series={};
+    for(const id of CHART_COINS){
+     const prices=Array.from({length:27},(_,i)=>[end+(i-26)*step,quoteResponse[cg[id]].usd*(1+i/500)]);
+     series[id]={id:cg[id],symbol:id,days:31,prices,observedAt:end,checkedAt:at,secondaryTimes:prices.slice(-3).map(x=>x[0])};
+    }
+    if(settings.window==='wrong')series.CREPE.id='crepe';
+    await route.fulfill({contentType:'application/json',headers:{'Access-Control-Allow-Origin':'https://tracker.test'},body:JSON.stringify({
+     version:2,source:'Crypto-Watch USD history',primary:'CoinGecko aggregate USD',secondary:'DefiLlama USD',currency:'USD',days:31,generatedAt:at,series})});return;
+   }
    if(u.origin==='https://crypto-watch-alerts.jfaread-crypto-watch.workers.dev'&&u.pathname==='/v1/quotes'){
     calls.gateway++;calls.events.push('gateway');
     if(settings.gateway==='network'){await route.abort();return;}
@@ -189,6 +201,31 @@ const CHART_COINS=['BTC','ETH','BNB','XRP','SOL','SHIB','KISHU','WKC','CREPE'];
  assert.equal(shared.calls.gateway,1);assert.equal(shared.calls.cache,0);assert.equal(shared.calls.quote,0);assert.equal(sharedState.series.length,9);assert.deepEqual(sharedSaved.spec.quoteRefresh.retainedIds,[]);assert.equal(sharedSaved.spec.quoteRefresh.state,'updated');assert(await shared.page.locator('#warning').isHidden());
  for(const [id,d]of allNine.data){const actual=sharedState.series.find(x=>x.id===id).last;assert.equal(actual.t,d.points.at(-1).t);assert.equal(actual.p,d.points.at(-1).p);}
  await shared.page.reload();await shared.page.getByText(/^(?:Prices checked|Quotes updated) ·/).waitFor();assert(await shared.page.locator('#warning').isHidden());assert.equal(shared.calls.gateway,1,'A recovered fresh chart does not loop through redundant quote checks');await shared.page.close();
+ // A fresh quote can be isolated by several stale hours of history. Recover
+ // from a recent local save automatically, without per-coin upstream traffic.
+ const separated=structuredClone(checkedRecent);
+ for(const [,d] of separated.data){
+  d.historyObservedAt=Date.now()-4*3600000;
+  d.points=d.points.filter(p=>p.t<=d.historyObservedAt||p===d.points.at(-1));
+  d.points.at(-1).gapBefore=true;
+  d.gaps=d.points.filter((p,i)=>i&&(p.gapBefore||p.t-d.points[i-1].t>5400000)).length;
+ }
+ const restored=await openRefreshPage({gateway:'fresh',primary:'network',stored:separated,autoRefresh:true,window:'fresh'});
+ await restored.page.getByText(/^(?:Prices checked|Quotes updated) ·/).waitFor();await waitForRefresh(restored.page);
+ assert.equal(restored.calls.windows,1);assert.equal(restored.calls.history,0);
+ assert.equal(restored.calls.gateway,1);assert.equal(restored.calls.quote,0);
+ const joined=await restored.page.evaluate(()=>JSON.parse(localStorage.getItem('wtct:v3:range:1D')));
+ assert.equal(joined.data.length,9);
+ for(const [id,d] of joined.data){
+  assert.equal(d.gaps,0,id);assert(d.points.some(p=>p.backup));assert(Date.now()-d.historyObservedAt<=3700000);
+  assert.equal(d.points.at(-1).t,quoteResponse[cg[id]].last_updated_at*1000);
+ }
+ assert.match(await restored.page.locator('#meta').innerText(),/DefiLlama/);
+ assert(await restored.page.locator('#warning').isHidden());await restored.page.close();
+ const wrong=await openRefreshPage({gateway:'fresh',stored:separated,autoRefresh:true,window:'wrong'});
+ await wrong.page.getByText(/^(?:Prices checked|Quotes updated) ·/).waitFor();await waitForRefresh(wrong.page);
+ assert.equal(wrong.calls.history,1);assert.match(await wrong.page.locator('#warning').innerText(),/delayed for CREPE\./);
+ await wrong.page.close();
  // A phone page being suspended must not count a cancelled network request as
  // a completed price check or delay its next attempt for five minutes.
  const suspended=await openRefreshPage({primary:'controlled',stored:checkedRecent,selected:['XRP'],autoRefresh:true}),pendingQuote=suspended.nextQuote();

@@ -14,13 +14,17 @@ export function alertApiOrigin(config){
 }
 export function applySiteCsp(html,config){
  const origin=alertApiOrigin(config);
+ const history=origin==='https://crypto-watch-alerts.jfaread-crypto-watch.workers.dev'
+   ? 'https://crypto-watch-history.jfaread-crypto-watch.workers.dev' : null;
+ html=html.replace(/<meta name="wtct-history-api"[^>]*>/g,'');
+ if(history)html=html.replace('<meta name="theme-color"',`<meta name="wtct-history-api" content="${history}/v1/history/"><meta name="theme-color"`);
  // Chart quotes share the existing service origin but never the alert monitor.
  // Keep the endpoint in build metadata so an unconfigured local build does not
  // accidentally contact a production service.
  html=html.replace(/<meta name="wtct-quotes-api"[^>]*>/g,'');
  if(origin)html=html.replace('<meta name="theme-color"',`<meta name="wtct-quotes-api" content="${origin}/v1/quotes"><meta name="theme-color"`);
  const hashes=[...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)].filter(([,attrs])=>!(/\bsrc\s*=/.test(attrs)||/type\s*=\s*["']application\/json["']/.test(attrs))).map(([, ,source])=>"'sha256-"+createHash('sha256').update(source).digest('base64')+"'");
- const policy="default-src 'none'; script-src 'self' "+hashes.join(' ')+"; style-src 'self' 'unsafe-inline'; connect-src 'self' https://data-api.binance.vision https://api.rss2json.com https://api.coingecko.com"+(origin?' '+origin:'')+"; img-src 'self' data:; media-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'";
+ const policy="default-src 'none'; script-src 'self' "+hashes.join(' ')+"; style-src 'self' 'unsafe-inline'; connect-src 'self' https://data-api.binance.vision https://api.rss2json.com https://api.coingecko.com"+(history?' '+history:'')+(origin?' '+origin:'')+"; img-src 'self' data:; media-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'";
  if(!/<meta http-equiv="Content-Security-Policy"/.test(html))throw Error('Missing site content security policy');
  return html.replace(/(<meta http-equiv="Content-Security-Policy" content=")[^"]*("\s*\/?>)/,(_,a,b)=>a+policy+b);
 }

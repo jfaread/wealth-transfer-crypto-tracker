@@ -214,3 +214,31 @@ test('history warning respects daily versus hourly observation cadence, not file
  b.data[0][1].historyObservedAt=now-HOUR;
  context.show(b);assert.equal(warning.hidden,true,'Recent genuine hourly observations clear the warning');
 });
+
+test('fresh quote and stale history recover on all nine charts from one shared request',async()=>{
+ const calls=[],all=Object.keys(cg),end=now-5000,base=Math.floor(end/HOUR)*HOUR-24*HOUR;
+ const quotes=new Map(all.map(id=>[id,{t:end,p:12}]));
+ const series=Object.fromEntries(all.map(id=>[id,{id:cg[id],symbol:id,days:31,observedAt:end-100000,
+   checkedAt:now,secondaryTimes:[base+22*HOUR,base+23*HOUR],prices:[...Array.from({length:25},(_,i)=>[base+i*HOUR,10]).filter(([t])=>t<end-100000),[end-100000,11]]}]));
+ const packet={version:2,source:'Crypto-Watch USD history',primary:'CoinGecko aggregate USD',secondary:'DefiLlama USD',
+   days:31,currency:'USD',generatedAt:now,series};
+ const context=vm.createContext({Date:Clock,Map,Set,CG_IDS:cg,ids:all,RANGES:{'1D':{}},setTimeout,clearTimeout,AbortController,DOMException,
+   document:{querySelector:()=>({content:'https://crypto-watch-history.jfaread-crypto-watch.workers.dev/v1/history/'})},
+   requestJSON:async url=>{calls.push(url);return packet;},bundles:new Map(),storageWrite:()=>{}});
+ vm.runInContext(part('function validBundle','for(const range of Object.keys(RANGES))')+
+   part('const sharedWindows','function validCurrentQuotes')+part('function applyCurrentQuotes','function rememberQuoteFailure'),context);
+ const old={spec:{source:'CoinGecko live',currency:'USD',range:'1D',start:base,end,step:HOUR},savedAt:now,
+   data:all.map(id=>[id,{id,base:10,points:[{t:base,p:10,r:0},{t:end,p:12,r:20,gapBefore:true}],gaps:1,historySavedAt:now,historyObservedAt:now-4*HOUR}])};
+ assert(context.needsHistory(old,'BTC'));
+ const fixed=await context.repairChartHistory(old,all,new AbortController().signal,quotes);
+ const next=context.applyCurrentQuotes(fixed,quotes,{attemptedAt:now});
+ assert.equal(calls.length,1);assert.equal(next.data.length,9);
+ for(const [id,d] of next.data){
+  assert.equal(d.gaps,0,id);assert.equal(d.historyObservedAt,end-100000);assert.equal(d.points.at(-1).t,end);
+  assert.equal(d.points.filter(p=>p.backup).length,2);assert.equal(context.needsHistory(next,id),false);
+ }
+ for(const mutate of [x=>x.id='crepe',x=>x.checkedAt=now+600000,x=>x.prices.reverse(),x=>x.secondaryTimes=[now+1]]){
+  const bad=structuredClone(packet);mutate(bad.series.CREPE);
+  assert.throws(()=>context.readSharedSeries(bad,'CREPE',old.spec,quotes.get('CREPE')));
+ }
+});
