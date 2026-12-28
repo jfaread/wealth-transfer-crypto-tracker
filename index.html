@@ -298,6 +298,11 @@ function preferPreparedBundle(candidate,current,selected=ids){
  return selected.filter(id=>before.has(id)).every(id=>after.has(id)&&(unresolved.includes(id)?after.get(id).points.at(-1).t>before.get(id).points.at(-1).t:after.get(id).points.at(-1).t>=before.get(id).points.at(-1).t));
 }
 let snapshotRequest=null,snapshotValue=null,snapshotCheckedAt=0;
+function snapshotDue(force,checkQuotes,historyDue){
+ // The publication contains every range. Switching periods can reuse it,
+ // including when automatic refresh is off and the embedded data is old.
+ return force||(checkQuotes&&historyDue&&Date.now()-snapshotCheckedAt>=300000);
+}
 async function getPreparedSnapshot(force=false){
  if(snapshotRequest)return snapshotRequest;
  if(!force&&snapshotValue)return snapshotValue;
@@ -586,7 +591,7 @@ async function load(force=false){
     return;
    }
    let b=fallbackBundle;
-   try{const snapshot=await getPreparedSnapshot(force||historyDue);if(run!==serial||signal.aborted)return;const candidate=snapshot.ranges[range];if(candidate&&(!b||candidate.savedAt>b.savedAt||(checkQuotes&&(candidate.spec.historySavedAt||candidate.savedAt)>(b.spec.historySavedAt||b.savedAt))))b=candidate;}catch(e){if(signal.aborted)throw e;}
+   try{const snapshot=await getPreparedSnapshot(snapshotDue(force,checkQuotes,historyDue));if(run!==serial||signal.aborted)return;const candidate=snapshot.ranges[range];if(candidate&&(!b||candidate.savedAt>b.savedAt||(checkQuotes&&(candidate.spec.historySavedAt||candidate.savedAt)>(b.spec.historySavedAt||b.savedAt))))b=candidate;}catch(e){if(signal.aborted)throw e;}
    if(!b||!wanted.every(id=>b.data.some(([key])=>key===id))){
     b=await recoverRange(range,wanted,signal);
     if(run!==serial||signal.aborted)return;

@@ -242,3 +242,17 @@ test('fresh quote and stale history recover on all nine charts from one shared r
   assert.throws(()=>context.readSharedSeries(bad,'CREPE',old.spec,quotes.get('CREPE')));
  }
 });
+
+test('a delayed shared publication is downloaded once for range changes and checked again when due',async()=>{
+ let calls=0,clock=now;
+ class Timeline extends Date{static now(){return clock;}}
+ const context=vm.createContext({Date:Timeline,Map,URL,location:{href:'https://tracker.test/'},
+   validBundle:()=>true,bundles:new Map(),storageWrite:()=>{},preferPreparedBundle:()=>false,
+   requestJSON:async()=>{calls++;return {version:1,updatedAt:clock-4*HOUR,ranges:{'1D':{spec:{range:'1D'}},'1M':{spec:{range:'1M'}}}};}});
+ vm.runInContext(part('let snapshotRequest','function showSnapshotStatus'),context);
+ const lookup=(force,auto)=>context.getPreparedSnapshot(context.snapshotDue(force,auto,true));
+ await lookup(false,true);await lookup(false,false);await lookup(false,true);
+ assert.equal(calls,1);
+ clock+=300000;await lookup(false,true);assert.equal(calls,2);
+ await lookup(true,false);assert.equal(calls,3);
+});
